@@ -38,6 +38,61 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+// ---- entry verification (Sunset Strikers): pre-flight checks of my own ----
+// buildDossier refuses an entry that breaks a cap, but it says nothing
+// about whether the game itself is complete. These checks run first and
+// fail fast with a plain message when a file the game needs is missing,
+// a staged screenshot is not a JPEG, or a source file is empty. They only
+// read listings, sizes and magic bytes, and they print the same summary
+// on every run, so the dossier stays byte-identical between runs.
+const REQUIRED_GAME_FILES = [
+  'game/index.html',
+  'game/src/main.js',
+  'game/src/world.js',
+  'game/src/render.js',
+  'game/src/config.js',
+  'game/src/input.js',
+];
+const EXPECTED_SCREENSHOTS = ['1-start.jpg', '2-play.jpg', '3-goal.jpg', '4-end.jpg'];
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+
+function verifyEntry(root: string): string[] {
+  const problems: string[] = [];
+  for (const rel of REQUIRED_GAME_FILES) {
+    const path = join(root, rel);
+    if (!existsSync(path)) {
+      problems.push(`entry: ${rel} is missing (the game cannot load without it)`);
+    } else if (lstatSync(path).size === 0) {
+      problems.push(`entry: ${rel} is empty (a 0-byte source file cannot run)`);
+    }
+  }
+  for (const name of EXPECTED_SCREENSHOTS) {
+    const path = join(root, 'screenshots', name);
+    if (!existsSync(path)) {
+      problems.push(`entry: screenshots/${name} is missing (the four staged shots are the cover set)`);
+      continue;
+    }
+    const head = Buffer.alloc(3);
+    const fd = openSync(path, 'r');
+    try {
+      readSync(fd, head, 0, 3, 0);
+    } finally {
+      closeSync(fd);
+    }
+    if (!head.equals(JPEG_MAGIC)) {
+      problems.push(`entry: screenshots/${name} is not a JPEG (the staged shots are JPEGs)`);
+    }
+  }
+  return problems;
+}
+
+const entryProblems = verifyEntry(out);
+if (entryProblems.length > 0) {
+  console.error(['main.ts: entry check failed:', ...entryProblems.map((line) => `  ${line}`)].join('\n'));
+  process.exit(1);
+}
+console.log(`entry check: ${REQUIRED_GAME_FILES.length} required modules present, ${EXPECTED_SCREENSHOTS.length} screenshots, ready to build the dossier`);
+
 try {
   writeFileSync(
     join(out, 'dossier.json'),

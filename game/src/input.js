@@ -1,153 +1,152 @@
-// Keyboard, mouse and touch input. Held keys give a steering direction;
-// one-shot presses (start, pause, pass, shoot) are queued and taken once by
-// the loop, so a press between two frames is never lost or counted twice.
-// Space charges a shot while held and fires on release; a mouse click or a
-// tap shoots straight at that spot.
+// Sunset Strikers — keyboard input.
+//
+// One small state machine sits between the browser's key events and the
+// simulation. It answers three questions for the world each tick:
+//   * which way is the player pushing (WASD or arrow keys),
+//   * is Space held down right now (shot charging / sprinting),
+//   * did a key just get tapped (shoot release, pass, Enter).
+//
+// Taps are edge-triggered and consumed: the world calls take(code) and the
+// tap disappears, so one physical press can never fire twice. The world
+// clears all pending taps whenever the phase changes, so a key pressed
+// during a goal celebration cannot accidentally restart the match later.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
+const RELEVANT_KEYS = new Set([
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Space',
+  'KeyX',
+  'KeyK',
+  'Enter',
+]);
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const CONFIRM = new Set(['Enter', 'NumpadEnter']);
-const SHOOT = new Set(['Space']);
-const PASS = new Set(['KeyX', 'KeyC']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const MUTE = new Set(['KeyM']);
-const SPRINT = new Set(['ShiftLeft', 'ShiftRight']);
+// The four movement keys, each mapped to a unit step. Arrow keys and WASD
+// share the same table so either hand can drive.
+const MOVE_KEYS = {
+  KeyW: { x: 0, y: -1 },
+  ArrowUp: { x: 0, y: -1 },
+  KeyS: { x: 0, y: 1 },
+  ArrowDown: { x: 0, y: 1 },
+  KeyA: { x: -1, y: 0 },
+  ArrowLeft: { x: -1, y: 0 },
+  KeyD: { x: 1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
+};
 
-export function createInput(canvas) {
-  const keys = new Set();
-  let actions = 0;
-  let shootRequest = null; // {power, aimX, aimY}
-  let passRequest = false;
-  let chargeStart = 0;
-  let charging = false;
-  let pointerAim = null; // last mouse position in logical coords
-  let touchMove = null; // {x, y} drag vector, -1..1
+export function createInput() {
+  // Keys currently held down.
+  const down = new Set();
+  // Keys tapped since the last time they were consumed. A tap is recorded
+  // once per physical press (auto-repeat is ignored).
+  const tapped = new Set();
 
-  function toLogical(clientX, clientY) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: (clientX - rect.left) * (1280 / rect.width),
-      y: (clientY - rect.top) * (720 / rect.height),
-    };
+  let attached = false;
+
+  function onKeyDown(event) {
+    if (!RELEVANT_KEYS.has(event.code)) return;
+    // Stop arrows and Space scrolling the page while playing.
+    event.preventDefault();
+    if (!event.repeat) tapped.add(event.code);
+    down.add(event.code);
   }
 
-  function fireShot(power, aim) {
-    shootRequest = { power, aimX: aim?.x ?? null, aimY: aim?.y ?? null };
+  function onKeyUp(event) {
+    down.delete(event.code);
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code) || RIGHT.has(event.code) || UP.has(event.code) ||
-        DOWN.has(event.code) || SHOOT.has(event.code) || CONFIRM.has(event.code) ||
-        PASS.has(event.code) || PAUSE.has(event.code) || MUTE.has(event.code)) {
-      event.preventDefault();
-    }
-    if (event.repeat) return;
-    keys.add(event.code);
-    if (CONFIRM.has(event.code)) actions |= ACTION_CONFIRM;
-    else if (PAUSE.has(event.code)) actions |= ACTION_PAUSE;
-    else if (MUTE.has(event.code)) actions |= ACTION_MUTE;
-    else if (PASS.has(event.code)) passRequest = true;
-    else if (SHOOT.has(event.code)) {
-      charging = true;
-      chargeStart = performance.now();
-    }
-  });
-  window.addEventListener('keyup', (event) => {
-    keys.delete(event.code);
-    if (SHOOT.has(event.code) && charging) {
-      charging = false;
-      const held = (performance.now() - chargeStart) / 1000;
-      const power = 0.35 + Math.min(held / 0.6, 1) * 0.65;
-      fireShot(power, pointerAim);
-    }
-  });
-  window.addEventListener('blur', () => {
-    keys.clear();
-    charging = false;
-    touchMove = null;
-  });
+  function onBlur() {
+    // If the window loses focus mid-charge, forget every held key so the
+    // player does not keep running or charging when they come back.
+    down.clear();
+  }
 
-  canvas.addEventListener('pointermove', (event) => {
-    pointerAim = toLogical(event.clientX, event.clientY);
-  });
-  canvas.addEventListener('pointerdown', (event) => {
-    const p = toLogical(event.clientX, event.clientY);
-    pointerAim = p;
-    if (event.pointerType === 'touch') {
-      touchMove = { startX: p.x, startY: p.y, x: 0, y: 0, t: performance.now() };
-    } else {
-      // Mouse click: shoot at the clicked spot; also confirms on menus.
-      actions |= ACTION_CONFIRM;
-      fireShot(0.85, p);
-    }
-  });
-  canvas.addEventListener('pointermove', (event) => {
-    if (touchMove && event.pointerType === 'touch') {
-      const p = toLogical(event.clientX, event.clientY);
-      touchMove.x = (p.x - touchMove.startX) / 90;
-      touchMove.y = (p.y - touchMove.startY) / 90;
-    }
-  });
-  canvas.addEventListener('pointerup', (event) => {
-    if (touchMove && event.pointerType === 'touch') {
-      const held = performance.now() - touchMove.t;
-      const moved = Math.hypot(touchMove.x, touchMove.y);
-      if (held < 220 && moved < 0.25) {
-        const p = toLogical(event.clientX, event.clientY);
-        fireShot(0.85, p);
-      }
-      touchMove = null;
-    }
-  });
-  canvas.addEventListener('pointercancel', () => { touchMove = null; });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+  const input = {
+    attach() {
+      if (attached) return;
+      attached = true;
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+    },
 
-  return {
-    /** Steering direction from keys (or a touch drag), each axis -1..1. */
-    move() {
-      let x = 0; let y = 0;
-      if (keys.has('ArrowLeft') || keys.has('KeyA')) x -= 1;
-      if (keys.has('ArrowRight') || keys.has('KeyD')) x += 1;
-      if (keys.has('ArrowUp') || keys.has('KeyW')) y -= 1;
-      if (keys.has('ArrowDown') || keys.has('KeyS')) y += 1;
-      if (x === 0 && y === 0 && touchMove) {
-        x = Math.max(-1, Math.min(1, touchMove.x));
-        y = Math.max(-1, Math.min(1, touchMove.y));
+    detach() {
+      if (!attached) return;
+      attached = false;
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      down.clear();
+      tapped.clear();
+    },
+
+    // Is this key held down right now?
+    held(code) {
+      return down.has(code);
+    },
+
+    // Was this key tapped since it was last consumed? Consumes the tap.
+    take(code) {
+      if (!tapped.has(code)) return false;
+      tapped.delete(code);
+      return true;
+    },
+
+    // Forget every pending tap without acting on it. Used on phase changes.
+    discardAll() {
+      tapped.clear();
+    },
+
+    // True if any relevant key was tapped and not yet consumed.
+    anyTapped() {
+      return tapped.size > 0;
+    },
+
+    // Movement direction from WASD / arrows, normalised to length 1.
+    // Returns { x, y } with x right, y down. Zero when nothing is pressed.
+    axis() {
+      let x = 0;
+      let y = 0;
+      for (const code of down) {
+        const step = MOVE_KEYS[code];
+        if (!step) continue;
+        x += step.x;
+        y += step.y;
       }
-      return { x, y };
+      if (x === 0 && y === 0) return { x: 0, y: 0 };
+      const length = Math.hypot(x, y);
+      return { x: x / length, y: y / length };
     },
-    sprint() {
-      for (const code of SPRINT) if (keys.has(code)) return true;
-      return false;
+
+    // Is the player pushing in any direction at all?
+    moving() {
+      return down.has('KeyW') || down.has('KeyA') || down.has('KeyS') ||
+        down.has('KeyD') || down.has('ArrowUp') || down.has('ArrowDown') ||
+        down.has('ArrowLeft') || down.has('ArrowRight');
     },
-    /** 0..1 while Space is held, for the on-screen power bar. */
-    charge() {
-      if (!charging) return 0;
-      return Math.min((performance.now() - chargeStart) / 600, 1);
+
+    // Space is the shoot button: hold to charge, release to shoot.
+    get shootHeld() {
+      return down.has('Space');
     },
-    pointerAim() { return pointerAim; },
-    takeShoot() {
-      const shot = shootRequest;
-      shootRequest = null;
-      return shot;
+
+    // X (or K) is the pass button while attacking, and the tackle button
+    // while defending. take('KeyX') / take('KeyK') is how the world reads it.
+    passTapped() {
+      return this.take('KeyX') || this.take('KeyK');
     },
-    takePass() {
-      const pass = passRequest;
-      passRequest = false;
-      return pass;
-    },
-    shootNow(power, aim) { fireShot(power, aim); },
-    passNow() { passRequest = true; },
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+
+    // Enter starts the match from the title screen and restarts it after
+    // full time. take('Enter') is how the world and main loop read it.
+    enterTapped() {
+      return this.take('Enter');
     },
   };
+
+  return input;
 }
